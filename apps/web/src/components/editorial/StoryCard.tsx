@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { StoryRecord } from "@/lib/queries";
 import { BookmarkButton } from "./BookmarkButton";
+import { StoryNarrative } from "./StoryNarrative";
 
 export function StoryCard({ story, kicker }: { story: StoryRecord; kicker?: string }) {
   const primarySource = story.sources[0];
@@ -36,7 +37,15 @@ export function StoryCard({ story, kicker }: { story: StoryRecord; kicker?: stri
           {story.canonicalTitle}
         </Link>
       </h3>
-      <p className="mt-3 text-[15px] leading-7 text-ink/80">{story.summary}</p>
+      <StoryNarrative
+        summary={story.summary}
+        whyItMatters={story.whyItMatters}
+        summaryClassName="mt-3 text-[15px] leading-7 text-ink/80"
+        whyContainerClassName="mt-3"
+        whyLabel="Why it matters"
+        whyLabelClassName="text-[10px] uppercase tracking-[0.2em] text-crimson"
+        whyClassName="mt-1 text-sm leading-6 text-ink"
+      />
       <div className="mt-auto pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-rule/40 text-xs">
         <span className="text-mute">
           {primarySource?.sourceName ?? "Newsletter"} · {story.sources.length} source

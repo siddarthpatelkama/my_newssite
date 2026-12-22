@@ -4,6 +4,7 @@ import { DefaultShell } from "@/components/layout/DefaultShell";
 import { SourceList } from "@/components/editorial/SourceList";
 import { StoryTimeline } from "@/components/editorial/StoryTimeline";
 import { StoryFeedback } from "@/components/telemetry/StoryFeedback";
+import { StoryNarrative } from "@/components/editorial/StoryNarrative";
 import { getStories, getStory } from "@/lib/queries";
 
 export const dynamic = "force-dynamic";
@@ -23,13 +24,15 @@ export default async function StoryPage({ params }: { params: Promise<{ id: stri
       <article className="mx-auto max-w-3xl">
         <p className="text-[11px] uppercase tracking-[0.24em] text-crimson">{story.category?.replace("-", " ")}</p>
         <h1 className="mt-3 font-serif text-4xl leading-tight sm:text-5xl">{story.canonicalTitle}</h1>
-        <p className="mt-6 font-serif text-2xl leading-9 text-ink/80">{story.summary}</p>
-        <div className="mt-10 border-y border-rule py-6">
-          <h2 className="text-[11px] uppercase tracking-[0.24em] font-medium text-crimson">
-            Why you should read this
-          </h2>
-          <p className="mt-3 text-lg leading-8 font-serif text-ink">{story.whyItMatters}</p>
-        </div>
+        <StoryNarrative
+          summary={story.summary}
+          whyItMatters={story.whyItMatters}
+          summaryClassName="mt-6 font-serif text-2xl leading-9 text-ink/80"
+          whyContainerClassName="mt-10 border-y border-rule py-6"
+          whyLabel="Why you should read this"
+          whyLabelClassName="text-[11px] uppercase tracking-[0.24em] font-medium text-crimson"
+          whyClassName="mt-3 text-lg leading-8 font-serif text-ink"
+        />
         <ul className="mt-8 space-y-3">
           {story.keyPoints.map((point) => (
             <li key={point} className="border-l-2 border-crimson pl-4 leading-7">

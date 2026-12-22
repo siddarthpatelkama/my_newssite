@@ -78,12 +78,12 @@ export function extractArticlesFromHtml(html: string, fallbackText: string) {
     const title = fallbackText.split("\n").find((line) => line.trim().length > 8)?.slice(0, 180) ?? "Untitled item";
     articles.push({
       title,
-      contentText: fallbackText.slice(0, 8000),
+      contentText: fallbackText,
       contentHash: hashContent(fallbackText),
     });
   }
 
-  return articles.slice(0, 20);
+  return articles;
 }
 
 export function normalizeUrl(url: string): string | undefined {

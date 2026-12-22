@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
+import { createHash } from "node:crypto";
+import { normalizeStoryParagraph, splitTextIntoChunks, STORY_CATEGORIES } from "@signalos/shared";
 import { createAdminSupabase } from "@/lib/supabase/admin";
 
 export const maxDuration = 60; // Allow sufficient time for batch Gemini triage
@@ -29,6 +31,11 @@ function isDeterministicTimeWaster(subject: string, content: string): { isWaste:
   }
 
   return { isWaste: false, reason: "" };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
 }
 
 export async function GET() {
@@ -94,6 +101,7 @@ export async function POST() {
         triaged: 0,
         approved: 0,
         ignored: 0,
+        deferred: 0,
         remainingFailed: 0,
       });
     }
@@ -111,10 +119,13 @@ export async function POST() {
 
     let approvedCount = 0;
     let ignoredCount = 0;
+    let deferredCount = 0;
 
     for (const email of failedEmails) {
-      const emailContent = (email.body_text || email.body_html || "").slice(0, 12000);
+      const emailContent = email.body_text || email.body_html || "";
       const sender = Array.isArray(email.newsletters) ? email.newsletters[0] : email.newsletters;
+      const chunks = splitTextIntoChunks(emailContent);
+      const segments = chunks.length > 0 ? chunks : [emailContent];
 
       // 1. Fast deterministic check
       const wasteCheck = isDeterministicTimeWaster(email.subject ?? "", emailContent);
@@ -127,7 +138,6 @@ export async function POST() {
             next_retry_at: null,
             error_message: `Waste of time: ${wasteCheck.reason}`,
             body_html: null,
-            body_text: null,
           })
           .eq("id", email.id);
         ignoredCount += 1;
@@ -138,134 +148,193 @@ export async function POST() {
       if (apiKey) {
         try {
           const ai = new GoogleGenAI({ apiKey });
-          const prompt = `You are the Chief Editorial Triager for SignalOS.
-This email previously failed processing. You must make a final binary decision: APPROVE or IGNORE.
-Under NO condition should this email be left in an uncertain or failed state.
+          const stories: Array<{
+            title: string;
+            summary: string;
+            whyItMatters: string;
+            category: string;
+            keyPoints: string[];
+            sourceClaims: Array<{ claim: string; supportingExcerpt: string }>;
+            contentText: string;
+          }> = [];
+          const reasons: string[] = [];
 
-CRITERIA:
-1. APPROVE ("approved": true):
-   - High-signal newsletter content: AI research, software engineering, coding tutorials, tech architecture, hackathons, or startup insights that an ambitious tech student must know.
-   - Extract title, summary (2-3 sentences), whyItMatters (for tech student builder), category, and keyPoints.
-
-2. IGNORE ("approved": false):
-   - Transactional notices (OTP, password reset, login verification, receipts, billing statements, promotional sales) OR corrupt unreadable content.
-   - State explicit reason in "reason".
+          for (let index = 0; index < segments.length; index += 1) {
+            const chunk = segments[index]!;
+            const prompt = `You are SignalOS's source-grounded editorial triager.
+This email previously failed processing. Review segment ${index + 1} of ${segments.length}; adjacent segments overlap.
+Extract every materially useful, distinct story from this segment. Do not select only one story. Combine duplicate coverage but keep independent developments separate.
+For each story, write exactly two concise prose paragraphs: summary describes what happened and essential facts; whyItMatters explains practical relevance to an Indian student and AI builder, including limitations, availability, cost, or next steps only when supported by the source.
+Ground every claim in this segment, preserve attribution and uncertainty, distinguish proposals from enacted changes, and keep each title, summary, and key point about the same story. Include exact sourceClaims excerpts. Do not invent personal details or hype. If important details cannot fit, flag the omission.
+If the segment has no useful stories, set approved false. Do not mark the entire email noise just because this segment has none.
 
 Subject: ${email.subject ?? "Untitled"}
 Sender: ${sender?.sender_email ?? "unknown"}
-Error Context: ${email.error_message || "None"}
-Raw Text:
-${emailContent.slice(0, 8000)}
+Error context: ${email.error_message || "None"}
+Segment:
+${chunk}
 
-Return valid JSON with this exact schema:
+Return JSON:
 {
   "approved": boolean,
-  "reason": "Clear explanation of decision",
-  "title": "Clean article title",
-  "summary": "2-3 sentences summarizing technical substance",
-  "whyItMatters": "Why an ambitious student developer should read this",
-  "category": "ai-research" | "startups" | "engineering" | "hackathons" | "business" | "science" | "careers" | "other",
-  "keyPoints": ["point 1", "point 2"]
+  "reason": "Clear explanation",
+  "stories": [
+    {
+      "title": "Clean story title",
+      "summary": "One paragraph explaining what happened and the essential facts",
+      "whyItMatters": "One paragraph explaining practical relevance",
+      "category": "ai-research",
+      "keyPoints": ["source-supported point"],
+      "sourceClaims": [{"claim": "Source-supported claim", "supportingExcerpt": "Exact quote from this segment"}]
+    }
+  ],
+  "title": "Legacy single-story title, same as the first stories[] title",
+  "summary": "Legacy single-story summary, same as the first stories[] summary",
+  "whyItMatters": "Legacy single-story importance, same as the first stories[] whyItMatters",
+  "category": "ai-research",
+  "keyPoints": ["legacy point"]
 }`;
 
-          const res = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents: prompt,
-            config: {
-              temperature: 0.2,
-              responseMimeType: "application/json",
-            },
-          });
+            const res = await ai.models.generateContent({
+              model: "gemini-2.5-flash",
+              contents: prompt,
+              config: {
+                temperature: 0.2,
+                responseMimeType: "application/json",
+              },
+            });
+            const parsed = asRecord(JSON.parse(res.text || "{}")) ?? {};
+            const reason = typeof parsed.reason === "string" ? parsed.reason : "";
+            if (reason) reasons.push(reason);
+            if (parsed.approved !== true) continue;
 
-          const rawText = res.text || "{}";
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+            const candidates: unknown[] = Array.isArray(parsed.stories) && parsed.stories.length > 0
+              ? parsed.stories
+              : [parsed];
+            for (const rawCandidate of candidates) {
+              const candidate = asRecord(rawCandidate);
+              if (!candidate) continue;
+              const rawCategory = typeof candidate.category === "string" ? candidate.category.toLowerCase() : "other";
+              const sourceClaims = Array.isArray(candidate.sourceClaims)
+                ? candidate.sourceClaims.map((rawClaim) => {
+                    const claim = asRecord(rawClaim);
+                    if (!claim) throw new Error("Triage returned a malformed source claim.");
+                    const supportingExcerpt = String(claim.supportingExcerpt || claim.supporting_excerpt || "");
+                    if (!supportingExcerpt || !chunk.includes(supportingExcerpt)) {
+                      throw new Error("Triage returned a source claim without an exact supporting excerpt.");
+                    }
+                    return { claim: String(claim.claim || ""), supportingExcerpt };
+                  })
+                : [];
+              const story = {
+                title: String(candidate.title || email.subject || "Newsletter Story"),
+                summary: normalizeStoryParagraph(String(candidate.summary || "")),
+                whyItMatters: normalizeStoryParagraph(String(
+                  candidate.whyItMatters || "The practical relevance is not established by the supplied source.",
+                )),
+                category: (STORY_CATEGORIES as readonly string[]).includes(rawCategory) ? rawCategory : "other",
+                keyPoints: Array.isArray(candidate.keyPoints) ? candidate.keyPoints.map(String) : [],
+                sourceClaims,
+                contentText: chunk,
+              };
+              if (!story.summary) continue;
+              const duplicate = stories.some(
+                (existing) =>
+                  existing.title.toLowerCase() === story.title.toLowerCase() &&
+                  existing.summary.toLowerCase() === story.summary.toLowerCase(),
+              );
+              if (!duplicate) stories.push(story);
+            }
+          }
 
-          if (parsed.approved) {
-            // Save article and story
-            const articlePayload = {
-              email_id: email.id,
-              title: String(parsed.title || email.subject || "Newsletter Article"),
-              source_name: sender?.sender_name ?? sender?.sender_email ?? null,
-              content_text: String(parsed.summary || emailContent.slice(0, 500)),
-              content_hash: `triage-${email.id}-${Date.now()}`,
-            };
+          if (stories.length > 0) {
+            for (let index = 0; index < stories.length; index += 1) {
+              const story = stories[index]!;
+              const contentHash = createHash("sha256")
+                .update(`${email.id}\n${story.title}\n${story.contentText}`)
+                .digest("hex");
+              const { data: article, error: articleError } = await supabase
+                .from("articles")
+                .insert({
+                  email_id: email.id,
+                  title: story.title,
+                  source_name: sender?.sender_name ?? sender?.sender_email ?? null,
+                  content_text: story.contentText,
+                  content_hash: contentHash,
+                })
+                .select("id")
+                .single();
+              if (articleError) throw articleError;
 
-            const { data: art } = await supabase
-              .from("articles")
-              .insert(articlePayload)
-              .select("id")
-              .maybeSingle();
+              const { data: createdStory, error: storyError } = await supabase
+                .from("stories")
+                .insert({
+                  canonical_title: story.title,
+                  summary: story.summary,
+                  why_it_matters: story.whyItMatters,
+                  category: story.category,
+                  key_points: story.keyPoints,
+                  entities: [],
+                  source_claims: story.sourceClaims,
+                  novelty_score: 0.7,
+                  quality_score: 0.7,
+                })
+                .select("id")
+                .single();
+              if (storyError) throw storyError;
 
-            const { data: createdStory } = await supabase
-              .from("stories")
-              .insert({
-                canonical_title: String(parsed.title || email.subject || "Newsletter Article"),
-                summary: String(parsed.summary || ""),
-                why_it_matters: String(parsed.whyItMatters || "High signal insight for tech builders."),
-                category: String(parsed.category || "other"),
-                key_points: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.map(String) : [],
-                entities: [],
-                novelty_score: 0.7,
-                quality_score: 0.7,
-              })
-              .select("id")
-              .single();
-
-            if (createdStory && art) {
-              await supabase.from("story_sources").upsert({
+              const { error: sourceError } = await supabase.from("story_sources").upsert({
                 story_id: createdStory.id,
-                article_id: art.id,
+                article_id: article.id,
               });
+              if (sourceError) throw sourceError;
             }
 
-            await supabase
+            const { error: updateError } = await supabase
               .from("emails")
               .update({
                 processing_status: "processed",
                 processing_started_at: null,
                 next_retry_at: null,
                 error_message: null,
-                body_html: null, // Purge heavy HTML to save Supabase free tier storage
+                body_html: null,
               })
               .eq("id", email.id);
-
+            if (updateError) throw updateError;
             approvedCount += 1;
             continue;
-          } else {
-            await supabase
-              .from("emails")
-              .update({
-                processing_status: "ignored",
-                processing_started_at: null,
-                next_retry_at: null,
-                error_message: `AI Triaged as Noise: ${String(parsed.reason || "Low signal").slice(0, 500)}`,
-                body_html: null,
-                body_text: null,
-              })
-              .eq("id", email.id);
-
-            ignoredCount += 1;
-            continue;
           }
+
+          const { error: ignoredUpdateError } = await supabase
+            .from("emails")
+            .update({
+              processing_status: "ignored",
+              processing_started_at: null,
+              next_retry_at: null,
+              error_message: `AI triage found no useful stories: ${reasons.join("; ").slice(0, 400) || "No substantive content"}`,
+              body_html: null,
+            })
+            .eq("id", email.id);
+          if (ignoredUpdateError) throw ignoredUpdateError;
+          ignoredCount += 1;
+          continue;
         } catch (geminiErr: unknown) {
           console.warn("[Admin Triage] Gemini evaluation error:", geminiErr);
         }
       }
 
-      // Fallback: If no Gemini key or call errored, resolve to ignored to ensure no email remains in 'failed'
-      await supabase
+      // Keep the source and retry later rather than treating an unavailable model as a negative editorial decision.
+      const { error: deferError } = await supabase
         .from("emails")
         .update({
-          processing_status: "ignored",
+          processing_status: "pending",
           processing_started_at: null,
-          next_retry_at: null,
-          error_message: "AI Triage Fallback: Excluded unparseable email",
-          body_html: null,
-          body_text: null,
+          next_retry_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+          error_message: "AI triage deferred: Gemini is unavailable or returned an error.",
         })
         .eq("id", email.id);
-
-      ignoredCount += 1;
+      if (deferError) throw deferError;
+      deferredCount += 1;
     }
 
     // Verify remaining failed
@@ -276,10 +345,11 @@ Return valid JSON with this exact schema:
 
     return NextResponse.json({
       success: true,
-      message: `Successfully triaged ${failedEmails.length} failed emails with AI.`,
+      message: `Triage checked ${failedEmails.length} failed emails; ${deferredCount} deferred for retry.`,
       triaged: failedEmails.length,
       approved: approvedCount,
       ignored: ignoredCount,
+      deferred: deferredCount,
       remainingFailed: remainingFailed ?? 0,
     });
   } catch (err: unknown) {

@@ -1,55 +1,85 @@
-import { DashboardConfigSchema, LAYOUT_VARIANTS, SECTION_TYPES, type DashboardConfig } from "@signalos/shared";
-import { writeBriefing, hasGeminiKey } from "../ai/gemini";
+import { DashboardConfigSchema, LAYOUT_VARIANTS, SECTION_TYPES } from "@signalos/shared";
+import { writeBriefing, hasGeminiKey, type RecentlyCoveredStory } from "../ai/gemini";
 import { env } from "../env";
 import { supabase } from "../supabase";
 import { withJobSpan } from "../telemetry";
+import { degradedBriefingDetails, fallbackConfig } from "./briefing-utils";
 
-function fallbackConfig(edition: string, stories: Array<{ id: string; canonical_title: string }>): DashboardConfig {
-  return {
-    edition,
-    layout: "balanced" as const,
-    sections: [
-      {
-        type: "top_stories" as const,
-        title: "The important developments",
-        storyIds: stories.slice(0, 4).map((story) => story.id),
-      },
-      {
-        type: "technical_deep_dive" as const,
-        title: "Understand the technology",
-        storyIds: stories.slice(4, 6).map((story) => story.id),
-      },
-      {
-        type: "radar" as const,
-        title: "Stories that keep developing",
-        storyIds: stories.slice(6, 8).map((story) => story.id),
-      },
-    ].filter((section) => section.storyIds.length > 0),
-  };
+async function getRecentlyCoveredStories(edition: string): Promise<RecentlyCoveredStory[]> {
+  const { data: previousBriefings, error: briefingsError } = await supabase
+    .from("daily_briefings")
+    .select("edition_date, sections")
+    .eq("status", "published")
+    .lt("edition_date", edition)
+    .order("edition_date", { ascending: false })
+    .limit(3);
+
+  if (briefingsError) {
+    console.warn("[generateDailyBriefing] Error loading recent editions:", briefingsError.message);
+    return [];
+  }
+
+  const editionByStoryId = new Map<string, string>();
+  for (const briefing of previousBriefings ?? []) {
+    if (!Array.isArray(briefing.sections)) continue;
+    for (const section of briefing.sections) {
+      if (!Array.isArray(section?.storyIds)) continue;
+      for (const storyId of section.storyIds) {
+        if (typeof storyId === "string" && !editionByStoryId.has(storyId)) {
+          editionByStoryId.set(storyId, briefing.edition_date);
+        }
+      }
+    }
+  }
+
+  const storyIds = [...editionByStoryId.keys()];
+  if (storyIds.length === 0) return [];
+
+  const { data: stories, error: storiesError } = await supabase
+    .from("stories")
+    .select("id, canonical_title, summary")
+    .in("id", storyIds);
+
+  if (storiesError) {
+    console.warn("[generateDailyBriefing] Error loading recently covered stories:", storiesError.message);
+    return [];
+  }
+
+  return (stories ?? []).map((story) => ({
+    id: story.id,
+    title: story.canonical_title,
+    summary: story.summary ?? "",
+    editionDate: editionByStoryId.get(story.id) ?? "",
+  }));
 }
 
 export async function generateDailyBriefing(date = new Date()) {
   const edition = date.toISOString().slice(0, 10);
+  const editionCutoff = date.toISOString();
   const since = new Date(date);
   since.setUTCDate(since.getUTCDate() - 2);
 
   let { data: stories, error } = await supabase
     .from("stories")
-    .select("id, canonical_title, summary, category")
+    .select("id, canonical_title, summary, why_it_matters, key_points, source_claims, category")
     .gte("last_updated_at", since.toISOString())
-    .order("novelty_score", { ascending: false })
-    .limit(12);
+    .lt("last_updated_at", editionCutoff)
+    .order("novelty_score", { ascending: false });
 
   if (error) {
     console.warn("[generateDailyBriefing] Error querying recent stories:", error.message);
   }
 
-  if (!stories?.length) {
-    const { data: fallbackStories } = await supabase
+  if (!stories?.length && error) {
+    const { data: fallbackStories, error: fallbackError } = await supabase
       .from("stories")
-      .select("id, canonical_title, summary, category")
+      .select("id, canonical_title, summary, why_it_matters, key_points, source_claims, category")
+      .lt("last_updated_at", editionCutoff)
       .order("last_updated_at", { ascending: false })
       .limit(12);
+    if (fallbackError) {
+      console.warn("[generateDailyBriefing] Error querying fallback stories:", fallbackError.message);
+    }
     stories = fallbackStories ?? [];
   }
 
@@ -60,8 +90,10 @@ export async function generateDailyBriefing(date = new Date()) {
   let config = fallbackConfig(edition, stories);
   let title = `SignalOS · ${edition}`;
   let introduction = "A curated view of developments across your newsletters.";
+  const geminiAvailable = hasGeminiKey();
+  let degraded = !geminiAvailable;
 
-  if (hasGeminiKey()) {
+  if (geminiAvailable) {
     try {
       // Query recent user taste feedback with full design metadata to inform adaptive UI theming
       const { data: rawTasteRatings } = await supabase
@@ -95,17 +127,21 @@ export async function generateDailyBriefing(date = new Date()) {
       const generated = await withJobSpan(
         "gemini.generate_daily_briefing",
         { "gen_ai.operation.name": "generate_daily_briefing" },
-        () =>
+        async () =>
           writeBriefing(
             stories.map((story) => ({
               id: story.id,
               title: story.canonical_title,
               summary: story.summary ?? "",
               category: story.category,
+              whyItMatters: story.why_it_matters,
+              keyPoints: Array.isArray(story.key_points) ? story.key_points : [],
+              sourceClaims: Array.isArray(story.source_claims) ? story.source_claims : [],
             })),
             {
               editionDate: edition,
               tasteRatings: parsedTasteRatings,
+              recentlyCoveredStories: await getRecentlyCoveredStories(edition),
             },
           ),
       );
@@ -131,11 +167,19 @@ export async function generateDailyBriefing(date = new Date()) {
         themeSpec: generated?.themeSpec,
       });
       if (parsed.success) config = parsed.data;
+      degraded = !parsed.success || validSections.length === 0;
       title = generated.title || title;
       introduction = generated.introduction || introduction;
     } catch (e) {
       console.warn("[generateDailyBriefing] Error generating AI briefing, using fallback:", e);
+      degraded = true;
     }
+  }
+
+  if (degraded) {
+    const details = degradedBriefingDetails(edition);
+    title = details.title;
+    introduction = details.introduction;
   }
 
   const { data: briefing, error: briefingError } = await supabase
@@ -183,5 +227,5 @@ export async function generateDailyBriefing(date = new Date()) {
     console.warn("[Storage Pruner] Warning pruning ignored body_html:", pruneErr);
   }
 
-  return { skipped: false, briefingId: briefing?.id, edition };
+  return { skipped: false, degraded, briefingId: briefing?.id, edition };
 }

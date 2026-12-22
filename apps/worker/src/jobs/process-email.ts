@@ -7,6 +7,7 @@ import {
   matchHistoricalContext,
   generateStoryEmbedding,
 } from "../ai/gemini";
+import type { ExtractedStory } from "@signalos/shared";
 import { extractArticlesFromHtml, hashContent, normalizeUrl } from "../gmail/parser";
 import { supabase } from "../supabase";
 import { env } from "../env";
@@ -23,6 +24,88 @@ async function withRetries<T>(fn: () => Promise<T>) {
     }
   }
   throw lastError;
+}
+
+async function persistTriagedStories(
+  emailId: string,
+  sourceName: string | null,
+  stories: Array<{ story: ExtractedStory; contentText: string }>,
+) {
+  for (const { story, contentText } of stories) {
+    const contentHash = hashContent(`${emailId}\n${story.title}\n${contentText}`);
+    const articlePayload = {
+      email_id: emailId,
+      title: story.title,
+      source_name: sourceName,
+      content_text: contentText,
+      content_hash: contentHash,
+    };
+
+    const { data: existingArticle, error: existingArticleError } = await supabase
+      .from("articles")
+      .select("id")
+      .eq("email_id", emailId)
+      .eq("content_hash", contentHash)
+      .maybeSingle();
+    if (existingArticleError) throw existingArticleError;
+
+    let articleId = existingArticle?.id;
+    if (!articleId) {
+      const { data: insertedArticle, error: articleError } = await supabase
+        .from("articles")
+        .insert(articlePayload)
+        .select("id")
+        .single();
+      if (articleError) throw articleError;
+      articleId = insertedArticle.id;
+    }
+
+    const { data: createdStory, error: storyError } = await supabase
+      .from("stories")
+      .insert({
+        canonical_title: story.title,
+        summary: story.summary,
+        why_it_matters: story.whyItMatters,
+        category: story.category,
+        key_points: story.keyPoints,
+        entities: story.entities,
+        source_claims: story.sourceClaims,
+        novelty_score: story.novelty,
+        quality_score: 0.6,
+      })
+      .select("id")
+      .single();
+    if (storyError) throw storyError;
+
+    const { error: sourceError } = await supabase.from("story_sources").upsert({
+      story_id: createdStory.id,
+      article_id: articleId,
+    });
+    if (sourceError) throw sourceError;
+
+    const { error: updateError } = await supabase.from("story_updates").insert({
+      story_id: createdStory.id,
+      note: `Initial coverage: Triaged into newsroom feed from ${sourceName ?? "newsletter"}.`,
+    });
+    if (updateError) throw updateError;
+
+    if (hasGeminiKey()) {
+      try {
+        const embedding = await generateStoryEmbedding(`${story.title}\n${story.summary}`);
+        const { error: embeddingError } = await supabase.from("story_embeddings").upsert(
+          {
+            story_id: createdStory.id,
+            embedding,
+            model: "text-embedding-004",
+          },
+          { onConflict: "story_id" },
+        );
+        if (embeddingError) throw embeddingError;
+      } catch (error) {
+        console.warn("[Story Embeddings] Non-fatal triage embedding warning:", error);
+      }
+    }
+  }
 }
 
 export function isObviousTimeWaster(subject: string, content: string): { isWaste: boolean; reason: string } {
@@ -57,8 +140,7 @@ export function isObviousTimeWaster(subject: string, content: string): { isWaste
 
 /**
  * Triage all emails currently stuck in 'failed' status using Gemini AI.
- * Guaranteed: No email is ever left in 'failed'. It is either approved (processed)
- * or marked as ignored (with explicit reasoning and HTML wiped to protect storage limits).
+ * Emails are approved, explicitly ignored, or deferred with their source text intact.
  */
 export async function triageFailedEmails(limit = 100) {
   const { data: failedEmails, error: fetchErr } = await supabase
@@ -69,22 +151,23 @@ export async function triageFailedEmails(limit = 100) {
 
   if (fetchErr) {
     console.error("[triageFailedEmails] Failed to query failed emails from Supabase:", fetchErr);
-    return { triaged: 0, approved: 0, ignored: 0 };
+    return { triaged: 0, approved: 0, ignored: 0, deferred: 0 };
   }
 
   if (!failedEmails || failedEmails.length === 0) {
-    return { triaged: 0, approved: 0, ignored: 0 };
+    return { triaged: 0, approved: 0, ignored: 0, deferred: 0 };
   }
 
   console.log(`[triageFailedEmails] Found ${failedEmails.length} failed emails. Triaging with AI now...`);
 
   let approvedCount = 0;
   let ignoredCount = 0;
+  let deferredCount = 0;
 
   for (const email of failedEmails) {
     try {
       const sender = Array.isArray(email.newsletters) ? email.newsletters[0] : email.newsletters;
-      const emailContent = (email.body_text || email.body_html || "").slice(0, 12000);
+      const emailContent = email.body_text || email.body_html || "";
 
       // Deterministic noise filter
       const wasteCheck = isObviousTimeWaster(email.subject ?? "", emailContent);
@@ -96,7 +179,6 @@ export async function triageFailedEmails(limit = 100) {
             processing_started_at: null,
             error_message: `Waste of time: ${wasteCheck.reason}`,
             body_html: null,
-            body_text: null,
           })
           .eq("id", email.id);
         ignoredCount += 1;
@@ -111,64 +193,18 @@ export async function triageFailedEmails(limit = 100) {
           errorMessage: email.error_message,
         });
 
-        if (triaged.approved && triaged.story) {
-          const articlePayload = {
-            email_id: email.id,
-            title: triaged.story.title,
-            source_name: sender?.sender_name ?? sender?.sender_email ?? null,
-            content_text: triaged.story.summary,
-            content_hash: hashContent(`triage-${email.id}-${Date.now()}`),
-          };
-          const { data: insertedArt } = await supabase
-            .from("articles")
-            .insert(articlePayload)
-            .select("id")
-            .maybeSingle();
+        const triagedStories = triaged.stories ?? (triaged.story && triaged.article
+          ? [{ story: triaged.story, contentText: triaged.article.contentText }]
+          : []);
 
-          const { data: createdStory } = await supabase
-            .from("stories")
-            .insert({
-              canonical_title: triaged.story.title,
-              summary: triaged.story.summary,
-              why_it_matters: triaged.story.whyItMatters,
-              category: triaged.story.category,
-              key_points: triaged.story.keyPoints,
-              entities: triaged.story.entities,
-              novelty_score: triaged.story.novelty,
-              quality_score: 0.6,
-            })
-            .select("id")
-            .single();
+        if (triaged.approved && triagedStories.length > 0) {
+          await persistTriagedStories(
+            email.id,
+            sender?.sender_name ?? sender?.sender_email ?? null,
+            triagedStories,
+          );
 
-          if (createdStory && insertedArt) {
-            await supabase.from("story_sources").upsert({
-              story_id: createdStory.id,
-              article_id: insertedArt.id,
-            });
-
-            await supabase.from("story_updates").insert({
-              story_id: createdStory.id,
-              note: `Initial coverage: Triaged into newsroom feed from ${sender?.sender_name ?? "newsletter"}.`,
-            });
-
-            if (hasGeminiKey()) {
-              try {
-                const embedding = await generateStoryEmbedding(`${triaged.story.title}\n${triaged.story.summary}`);
-                await supabase.from("story_embeddings").upsert(
-                  {
-                    story_id: createdStory.id,
-                    embedding,
-                    model: "text-embedding-004",
-                  },
-                  { onConflict: "story_id" },
-                );
-              } catch (embErr) {
-                console.warn("[Story Embeddings] Non-fatal embedding warning:", embErr);
-              }
-            }
-          }
-
-          await supabase
+          const { error: emailUpdateError } = await supabase
             .from("emails")
             .update({
               processing_status: "processed",
@@ -178,9 +214,10 @@ export async function triageFailedEmails(limit = 100) {
               body_html: null,
             })
             .eq("id", email.id);
+          if (emailUpdateError) throw emailUpdateError;
           approvedCount += 1;
         } else {
-          await supabase
+          const { error: emailUpdateError } = await supabase
             .from("emails")
             .update({
               processing_status: "ignored",
@@ -188,24 +225,23 @@ export async function triageFailedEmails(limit = 100) {
               next_retry_at: null,
               error_message: `AI Triaged as Noise: ${triaged.reason.slice(0, 500)}`,
               body_html: null,
-              body_text: null,
             })
             .eq("id", email.id);
+          if (emailUpdateError) throw emailUpdateError;
           ignoredCount += 1;
         }
       } else {
-        await supabase
+        const { error: deferError } = await supabase
           .from("emails")
           .update({
-            processing_status: "ignored",
+            processing_status: "pending",
             processing_started_at: null,
-            next_retry_at: null,
-            error_message: "AI Triage: No Gemini key configured. Triaged into ignored.",
-            body_html: null,
-            body_text: null,
+            next_retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+            error_message: "Triage deferred: no Gemini key is configured.",
           })
           .eq("id", email.id);
-        ignoredCount += 1;
+        if (deferError) throw deferError;
+        deferredCount += 1;
       }
     } catch (err: unknown) {
       console.error(`[triageFailedEmails] Triage error for "${email.subject}":`, err);
@@ -220,7 +256,7 @@ export async function triageFailedEmails(limit = 100) {
         msg.includes("high demand");
 
       if (isTransient && (email.processing_attempts ?? 0) < 5) {
-        await supabase
+        const { error: deferError } = await supabase
           .from("emails")
           .update({
             processing_status: "pending",
@@ -229,7 +265,9 @@ export async function triageFailedEmails(limit = 100) {
             error_message: `Transient triage error (will retry): ${msg.slice(0, 300)}`,
           })
           .eq("id", email.id);
-        return;
+        if (deferError) throw deferError;
+        deferredCount += 1;
+        continue;
       }
       await supabase
         .from("emails")
@@ -239,15 +277,14 @@ export async function triageFailedEmails(limit = 100) {
           next_retry_at: null,
           error_message: `AI Triage Exception: ${msg.slice(0, 500)}`,
           body_html: null,
-          body_text: null,
         })
         .eq("id", email.id);
       ignoredCount += 1;
     }
   }
 
-  console.log(`[triageFailedEmails] Completed: ${failedEmails.length} triaged (${approvedCount} approved, ${ignoredCount} ignored).`);
-  return { triaged: failedEmails.length, approved: approvedCount, ignored: ignoredCount };
+  console.log(`[triageFailedEmails] Completed: ${failedEmails.length} checked (${approvedCount} approved, ${ignoredCount} ignored, ${deferredCount} deferred).`);
+  return { triaged: failedEmails.length, approved: approvedCount, ignored: ignoredCount, deferred: deferredCount };
 }
 
 export async function processPendingEmails(limit = env.MAX_EMAILS_PER_SYNC || 50) {
@@ -300,7 +337,7 @@ async function processOneEmail(email: {
   newsletters: { sender_name: string | null; sender_email: string } | { sender_name: string | null; sender_email: string }[] | null;
 }) {
   const sender = Array.isArray(email.newsletters) ? email.newsletters[0] : email.newsletters;
-  const emailContent = (email.body_text || email.body_html || "").slice(0, 12000);
+  const emailContent = email.body_text || email.body_html || "";
 
   try {
     // 1. Filter out obvious transactional / security / OTP emails deterministically
@@ -314,7 +351,6 @@ async function processOneEmail(email: {
           processing_started_at: null,
           error_message: `Waste of time: ${wasteCheck.reason}`,
           body_html: null,
-          body_text: null,
         })
         .eq("id", email.id);
       if (error) throw error;
@@ -335,7 +371,7 @@ async function processOneEmail(email: {
         ),
       );
 
-      // If Gemini identifies this email as a waste of time, mark ignored and purge
+      // Retain plain text so a false-negative classification can be reviewed.
       if (!extracted.keep) {
         console.log(`[Curator] Filtered out waste of time: "${email.subject}". Reason: ${extracted.reason}`);
         const { error } = await supabase
@@ -345,7 +381,6 @@ async function processOneEmail(email: {
             processing_started_at: null,
             error_message: `Waste of time: ${extracted.reason.slice(0, 500)}`,
             body_html: null,
-            body_text: null,
           })
           .eq("id", email.id);
         if (error) throw error;
@@ -357,7 +392,9 @@ async function processOneEmail(email: {
           title: article.title,
           canonicalUrl: article.canonicalUrl ? normalizeUrl(article.canonicalUrl) : undefined,
           contentText: article.contentText,
-          contentHash: hashContent(`${article.canonicalUrl ? normalizeUrl(article.canonicalUrl) ?? "" : ""}\n${article.contentText}`),
+          contentHash: hashContent(
+            `${article.canonicalUrl ? normalizeUrl(article.canonicalUrl) ?? "" : ""}\n${article.title}\n${article.contentText}`,
+          ),
         }));
       }
     }
@@ -365,8 +402,8 @@ async function processOneEmail(email: {
     if (articles.length === 0 && (email.body_text?.trim() || email.subject?.trim())) {
       articles = [{
         title: email.subject || "Newsletter Intelligence",
-        contentText: (email.body_text || email.subject || "").slice(0, 5000),
-        contentHash: hashContent((email.body_text || email.subject || "").slice(0, 500)),
+        contentText: email.body_text || email.subject || "",
+        contentHash: hashContent(email.body_text || email.subject || ""),
       }];
     }
 
@@ -389,7 +426,7 @@ async function processOneEmail(email: {
 
       const existingArticle = await supabase
         .from("articles")
-        .select("id, title, canonical_url, content_text")
+        .select("id, title, canonical_url, content_text, source_name")
         .eq("content_hash", article.contentHash)
         .eq("email_id", email.id)
         .maybeSingle();
@@ -400,7 +437,7 @@ async function processOneEmail(email: {
         const { data: inserted, error: articleError } = await supabase
           .from("articles")
           .insert(articlePayload)
-          .select("id, title, canonical_url, content_text")
+          .select("id, title, canonical_url, content_text, source_name")
           .maybeSingle();
         if (articleError) throw articleError;
         articleRow = inserted;
@@ -414,6 +451,7 @@ async function processOneEmail(email: {
                 title: articleRow.title,
                 content: articleRow.content_text ?? article.title,
                 url: articleRow.canonical_url ?? undefined,
+                sourceName: articleRow.source_name ?? undefined,
               }),
             ),
           )
@@ -524,8 +562,14 @@ async function processOneEmail(email: {
         const { error: storyUpdateError } = await supabase
           .from("stories")
           .update({
+            canonical_title: synthesized.title,
             summary: synthesized.summary,
             why_it_matters: synthesized.whyItMatters,
+            category: synthesized.category,
+            key_points: synthesized.keyPoints,
+            entities: synthesized.entities,
+            source_claims: synthesized.sourceClaims,
+            novelty_score: synthesized.novelty,
             last_updated_at: new Date().toISOString(),
           })
           .eq("id", storyId);
@@ -574,71 +618,34 @@ async function processOneEmail(email: {
           errorMessage: message,
         });
 
-        if (triaged.approved && triaged.story) {
-          const articlePayload = {
-            email_id: email.id,
-            title: triaged.story.title,
-            source_name: sender?.sender_name ?? sender?.sender_email ?? null,
-            content_text: triaged.story.summary,
-            content_hash: hashContent(`triage-${email.id}-${Date.now()}`),
-          };
-          const { data: insertedArt } = await supabase.from("articles").insert(articlePayload).select("id").maybeSingle();
-          const { data: createdStory } = await supabase.from("stories").insert({
-            canonical_title: triaged.story.title,
-            summary: triaged.story.summary,
-            why_it_matters: triaged.story.whyItMatters,
-            category: triaged.story.category,
-            key_points: triaged.story.keyPoints,
-            entities: triaged.story.entities,
-            novelty_score: triaged.story.novelty,
-            quality_score: 0.6,
-          }).select("id").single();
+        const triagedStories = triaged.stories ?? (triaged.story && triaged.article
+          ? [{ story: triaged.story, contentText: triaged.article.contentText }]
+          : []);
 
-          if (createdStory && insertedArt) {
-            await supabase.from("story_sources").upsert({
-              story_id: createdStory.id,
-              article_id: insertedArt.id,
-            });
-
-            await supabase.from("story_updates").insert({
-              story_id: createdStory.id,
-              note: `Initial coverage: Triaged into newsroom feed from ${sender?.sender_name ?? "newsletter"}.`,
-            });
-
-            if (hasGeminiKey()) {
-              try {
-                const embedding = await generateStoryEmbedding(`${triaged.story.title}\n${triaged.story.summary}`);
-                await supabase.from("story_embeddings").upsert(
-                  {
-                    story_id: createdStory.id,
-                    embedding,
-                    model: "text-embedding-004",
-                  },
-                  { onConflict: "story_id" },
-                );
-              } catch (embErr) {
-                console.warn("[Story Embeddings] Non-fatal embedding warning:", embErr);
-              }
-            }
-          }
-
-          await supabase.from("emails").update({
+        if (triaged.approved && triagedStories.length > 0) {
+          await persistTriagedStories(
+            email.id,
+            sender?.sender_name ?? sender?.sender_email ?? null,
+            triagedStories,
+          );
+          const { error: emailUpdateError } = await supabase.from("emails").update({
             processing_status: "processed",
             processing_started_at: null,
             next_retry_at: null,
             error_message: null,
             body_html: null,
           }).eq("id", email.id);
+          if (emailUpdateError) throw emailUpdateError;
           return;
         } else {
-          await supabase.from("emails").update({
+          const { error: emailUpdateError } = await supabase.from("emails").update({
             processing_status: "ignored",
             processing_started_at: null,
             next_retry_at: null,
             error_message: `AI Triaged as Noise: ${triaged.reason.slice(0, 500)}`,
             body_html: null,
-            body_text: null,
           }).eq("id", email.id);
+          if (emailUpdateError) throw emailUpdateError;
           return;
         }
       } catch (triageFallbackErr) {
@@ -672,7 +679,6 @@ async function processOneEmail(email: {
       next_retry_at: null,
       error_message: `Triaged: Processing unrecoverable (${message.slice(0, 300)})`,
       body_html: null,
-      body_text: null,
     }).eq("id", email.id);
   }
 }

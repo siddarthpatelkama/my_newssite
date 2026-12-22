@@ -11,6 +11,7 @@
     "briefing": "tsx src/index.ts briefing",
     "backfill": "tsx src/index.ts backfill",
     "run": "tsx src/index.ts run",
+    "test": "tsx --test src/ai/gemini.prompts.test.ts",
     "typecheck": "tsc --noEmit",
     "lint": "echo \"no lint\"",
     "build": "tsc --noEmit"

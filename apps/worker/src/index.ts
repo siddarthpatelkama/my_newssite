@@ -100,7 +100,7 @@ async function main() {
     }
     case "run": {
       let sync = { scanned: 0, inserted: 0 };
-      let triage = { triaged: 0, approved: 0, ignored: 0 };
+      let triage = { triaged: 0, approved: 0, ignored: 0, deferred: 0 };
       let process = { processed: 0 };
       let briefing: any = { skipped: true };
 
@@ -122,8 +122,8 @@ async function main() {
             { "job.type": "email.triage" },
             () => triageFailedEmails(100),
           ),
-        )) ?? { triaged: 0, approved: 0, ignored: 0 };
-        console.log(`[Worker] AI Triage completed: ${triage.triaged} triaged (${triage.approved} approved, ${triage.ignored} ignored).`);
+        )) ?? { triaged: 0, approved: 0, ignored: 0, deferred: 0 };
+        console.log(`[Worker] AI Triage completed: ${triage.triaged} checked (${triage.approved} approved, ${triage.ignored} ignored, ${triage.deferred} deferred).`);
       } catch (err: any) {
         console.error("[Worker] Warning during AI triage:", err?.message || err);
       }
